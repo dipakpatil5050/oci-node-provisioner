@@ -1,82 +1,117 @@
-import oci
+"""Check or request the one configured OCI instance, once per Actions run."""
+import argparse
 import os
-import time
-from dotenv import load_dotenv
+import sys
+import uuid
 
-load_dotenv()
+import oci
 
-# Setup configuration from environment variables
-config = {
-    "user": os.getenv("OCI_USER_ID"),
-    "key_content": os.getenv("OCI_PRIVATE_KEY"),
-    "fingerprint": os.getenv("OCI_FINGERPRINT"),
-    "tenancy": os.getenv("OCI_TENANCY_ID"),
-    "region": os.getenv("OCI_REGION")
-}
 
-try:
-    compute_client = oci.core.ComputeClient(config)
-    print("OCI Authentication Successful. Initializing loop sequence...")
-except Exception as e:
-    print(f"Authentication Failed: {e}")
-    exit(1)
+class SettingError(Exception):
+    pass
 
-# Execution parameters
-compartment_id = os.getenv("OCI_TENANCY_ID")
-subnet_id = os.getenv("OCI_SUBNET_ID")
-image_id = os.getenv("OCI_IMAGE_ID")
-public_ssh_key = os.getenv("OCI_PUBLIC_SSH_KEY") 
 
-# SAFETY CHECK: Verify the key actually loaded from GitHub Secrets
-if not public_ssh_key or public_ssh_key.strip() == "":
-    print("CRITICAL ERROR: OCI_PUBLIC_SSH_KEY is empty or missing from your secrets!")
-    exit(1)
+def setting(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SettingError(f"Missing setting {name}")
+    return value
 
-# Availability Domains to cycle through
-ads = ["uufj:PHX-AD-1", "uufj:PHX-AD-2", "uufj:PHX-AD-3"]
 
-total_attempts = 60 
+def target():
+    models = oci.core.models
+    cpu = int(setting("OCI_OCPUS"))
+    ram = int(setting("OCI_MEMORY_GB"))
+    disk = int(setting("OCI_BOOT_VOLUME_GB"))
+    shape = setting("OCI_SHAPE")
+    public = setting("ASSIGN_PUBLIC_IP").lower()
+    if shape != "VM.Standard.A1.Flex" or not (1 <= cpu <= 2 and 1 <= ram <= 12):
+        raise SettingError("Shape exceeds the local watcher's configured A1 budget")
+    if not 50 <= disk <= 200 or public not in {"true", "false"}:
+        raise SettingError("Invalid boot volume size or public IP setting")
+    return models.LaunchInstanceDetails(
+        availability_domain=setting("OCI_AVAILABILITY_DOMAIN"),
+        compartment_id=setting("OCI_COMPARTMENT_ID"),
+        display_name=setting("OCI_INSTANCE_NAME"),
+        shape=shape,
+        shape_config=models.LaunchInstanceShapeConfigDetails(ocpus=cpu, memory_in_gbs=ram),
+        source_details=models.InstanceSourceViaImageDetails(
+            image_id=setting("OCI_IMAGE_ID"), boot_volume_size_in_gbs=disk
+        ),
+        create_vnic_details=models.CreateVnicDetails(
+            subnet_id=setting("OCI_SUBNET_ID"), assign_public_ip=(public == "true")
+        ),
+        metadata={"ssh_authorized_keys": setting("OCI_PUBLIC_SSH_KEY")},
+        instance_options=models.InstanceOptions(are_legacy_imds_endpoints_disabled=True),
+        is_pv_encryption_in_transit_enabled=True,
+    )
 
-for i in range(1, total_attempts + 1):
-    current_ad = ads[(i - 1) % len(ads)]
-    print(f"[Attempt {i}/{total_attempts}] Requesting instance in {current_ad}...")
-    
+
+def provision(compute, details, region, apply):
+    instances = oci.pagination.list_call_get_all_results(
+        compute.list_instances, compartment_id=details.compartment_id
+    ).data
+    active = [vm for vm in instances if vm.lifecycle_state != "TERMINATED"]
+    if any(vm.display_name == details.display_name for vm in active):
+        print("An instance with the configured name already exists. No launch requested.")
+        return
+    other = [vm.shape_config for vm in active if vm.shape == details.shape]
+    if (sum(s.ocpus for s in other) + details.shape_config.ocpus > 2 or
+            sum(s.memory_in_gbs for s in other) + details.shape_config.memory_in_gbs > 12):
+        raise SettingError("Existing A1 usage exceeds the remaining configured budget")
+    if not apply:
+        print("Preflight passed. No matching active instance. No launch requested.")
+        return
+
+    # Reuse the token across runners if OCI accepted a request but its response was lost.
+    identity = "/".join((region, details.compartment_id, details.display_name))
+    token = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
     try:
-        request = oci.core.models.LaunchInstanceDetails(
-            display_name="FX-Backend-Server",
-            compartment_id=compartment_id,
-            availability_domain=current_ad,
-            shape="VM.Standard.A1.Flex",
-            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=2,
-                memory_in_gbs=12
-            ),
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                source_type="image",
-                image_id=image_id,
-                boot_volume_size_in_gbs=100
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_id,
-                assign_public_ip=True,
-                assign_private_dns_record=True,
-                display_name="forexalertsvnic"
-            ),
-            metadata={
-                "ssh_authorized_keys": str(public_ssh_key).strip()
-            }
-        )
-        
-        response = compute_client.launch_instance(request)
-        if response.status == 200:
-            print("SUCCESS! Authorized Server creation initialized perfectly.")
-            exit(0)
-            
-    except oci.exceptions.ServiceError as e:
-        if "Out of host capacity" in str(e) or e.status == 500:
-            print(f"-> Capacity Unavailable. Resting 60 seconds...")
-        else:
-            print(f"-> API Error: {e.message}")
-            
-    if i < total_attempts:
-        time.sleep(60)
+        compute.launch_instance(details, opc_retry_token=token,
+                                retry_strategy=oci.retry.NoneRetryStrategy())
+    except oci.exceptions.ServiceError as exc:
+        reason = f"{exc.code} {exc.message}".lower()
+        if any(term in reason for term in ("out of host capacity", "outofhostcapacity",
+                                           "insufficient capacity", "capacity is not available",
+                                           "out of capacity")):
+            print("OCI has no host capacity. The next scheduled run can try again.")
+            return
+        raise
+    print("OCI accepted the launch request. Later runs will check for the instance.")
+
+
+def run(apply):
+    config = {k: setting(v) for k, v in {
+        "user": "OCI_USER_ID", "tenancy": "OCI_TENANCY_ID", "region": "OCI_REGION",
+        "fingerprint": "OCI_FINGERPRINT", "key_content": "OCI_PRIVATE_KEY",
+    }.items()}
+    details = target()
+    compute = oci.core.ComputeClient(config)
+    identity = oci.identity.IdentityClient(config)
+    domains = identity.list_availability_domains(details.compartment_id).data
+    if details.availability_domain not in {ad.name for ad in domains}:
+        raise SettingError("Availability domain does not match the OCI region")
+    subnet = oci.core.VirtualNetworkClient(config).get_subnet(details.create_vnic_details.subnet_id).data
+    if subnet.lifecycle_state != "AVAILABLE":
+        raise SettingError("Subnet is unavailable")
+    if subnet.availability_domain and subnet.availability_domain != details.availability_domain:
+        raise SettingError("Subnet belongs to another availability domain")
+    if subnet.prohibit_public_ip_on_vnic and details.create_vnic_details.assign_public_ip:
+        raise SettingError("Subnet prohibits public IPs")
+    image = compute.get_image(details.source_details.image_id).data
+    if image.lifecycle_state != "AVAILABLE":
+        raise SettingError("Image is unavailable")
+    provision(compute, details, config["region"], apply)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="Allow one launch request")
+    try:
+        run(parser.parse_args().apply)
+    except oci.exceptions.ServiceError as exc:
+        sys.exit(f"OCI returned HTTP {exc.status} ({exc.code}).")
+    except SettingError as exc:
+        sys.exit(str(exc))
+    except Exception as exc:
+        sys.exit(f"Provisioning check failed ({type(exc).__name__}).")

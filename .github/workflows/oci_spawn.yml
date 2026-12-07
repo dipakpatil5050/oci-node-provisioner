@@ -1,27 +1,44 @@
-name: Continuous OCI Python SDK Provisioner Loop
+name: OCI instance provisioner
+run-name: OCI ${{ inputs.operation || 'apply' }} ${{ inputs.check_id }}
 on:
   schedule:
-    - cron: '*/5 * * * *'  # Runs every 5 minutes automatically
-  workflow_dispatch:       # Allows manual execution triggers
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        description: Operation
+        options: [check, apply]
+        default: check
+      check_id:
+        description: Optional preflight identifier
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-instance-provisioning
+  cancel-in-progress: false
 
 jobs:
-  attempt-build:
+  provision:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'check') ||
+      vars.OCI_PROVISIONING_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Check out repository code
-        uses: actions/checkout@v4
-
-      - name: Set up Python Environment
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.10'
-
-      - name: Install SDK Requirements
-        run: pip install -r requirements.txt
-
-      - name: Execute Python Provisioning Engine
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Check OCI and request capacity when enabled
         env:
-          PYTHONUNBUFFERED: "1"
           OCI_USER_ID: ${{ secrets.OCI_USER_ID }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -29,6 +46,20 @@ jobs:
           OCI_REGION: ${{ secrets.OCI_REGION }}
           OCI_SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
           OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
-          # ADD THIS RUNNER MAPPING LINE RIGHT HERE:
-          OCI_PUBLIC_SSH_KEY: ${{ secrets.OCI_PUBLIC_SSH_KEY }} 
-        run: python "Ampere 12 ram 2 cpu/bot.py"
+          OCI_PUBLIC_SSH_KEY: ${{ secrets.OCI_PUBLIC_SSH_KEY }}
+          OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
+          OCI_COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+          OCI_INSTANCE_NAME: ${{ vars.OCI_INSTANCE_NAME }}
+          OCI_SHAPE: ${{ vars.OCI_SHAPE }}
+          OCI_OCPUS: ${{ vars.OCI_OCPUS }}
+          OCI_MEMORY_GB: ${{ vars.OCI_MEMORY_GB }}
+          OCI_BOOT_VOLUME_GB: ${{ vars.OCI_BOOT_VOLUME_GB }}
+          ASSIGN_PUBLIC_IP: ${{ vars.ASSIGN_PUBLIC_IP }}
+          OPERATION: ${{ inputs.operation || 'apply' }}
+        shell: bash
+        run: |
+          if [[ "$OPERATION" == "apply" ]]; then
+            python "Ampere 12 ram 2 cpu/bot.py" --apply
+          else
+            python "Ampere 12 ram 2 cpu/bot.py"
+          fi
